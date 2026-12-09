@@ -28,6 +28,38 @@ const getPageNumbers = (current, total) => {
   return pages;
 };
 
+// Format database timestamp in Asia/Kolkata (IST) without double-conversion or fabricating current time
+const IST_FORMATTER = new Intl.DateTimeFormat("en-IN", {
+  timeZone: "Asia/Kolkata",
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: true,
+});
+
+const formatRecordingDateTime = (rec) => {
+  if (!rec) return "N/A";
+  const rawIso = rec.started_at || rec.created_at;
+  if (typeof rawIso === "string" && rawIso.trim()) {
+    const trimmed = rawIso.trim();
+    const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+    const normalized = hasTz ? trimmed : `${trimmed.replace(" ", "T")}Z`;
+    const parsed = new Date(normalized);
+    if (!Number.isNaN(parsed.getTime())) {
+      return IST_FORMATTER.format(parsed);
+    }
+  }
+  const datePart = typeof rec.call_date === "string" ? rec.call_date.trim() : "";
+  const timePart = typeof rec.start_time === "string" ? rec.start_time.trim() : "";
+  if (datePart && timePart) return `${datePart} ${timePart}`;
+  if (datePart) return datePart;
+  if (timePart) return timePart;
+  return "N/A";
+};
+
 export default function CallRecordings() {
   const [recordings, setRecordings] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -672,7 +704,7 @@ export default function CallRecordings() {
                     </td>
 
                     <td style={{ color: "var(--muted)", whiteSpace: "nowrap" }}>
-                      {rec.call_date} {rec.start_time}
+                      {formatRecordingDateTime(rec)}
                     </td>
 
                     <td style={{ fontFamily: "monospace", color: "var(--fg)", fontWeight: "600" }}>

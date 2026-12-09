@@ -147,10 +147,40 @@ export default function Voice() {
   const lastSentTranscriptRef = useRef("");
   const lastSentTimeRef = useRef(0);
 
-  // Audio Chunk Playback Queue
+  // Audio Chunk Playback Queue & Persistent Web Audio Context
   const audioQueueRef = useRef([]);
   const isPlayingQueueRef = useRef(false);
   const currentAudioRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const currentSourceRef = useRef(null);
+  const activeSessionIdRef = useRef(null);
+  const [monitorAudioStatus, setMonitorAudioStatus] = useState("Audio Connected");
+  const [audioBlocked, setAudioBlocked] = useState(false);
+
+  const ensureAudioContextUnlocked = async () => {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+        audioCtxRef.current = new AudioCtx();
+      }
+      if (audioCtxRef.current.state === "suspended") {
+        await audioCtxRef.current.resume();
+      }
+      if (audioCtxRef.current.state === "running") {
+        setAudioBlocked(false);
+        setMonitorAudioStatus((prev) => (prev === "Audio Connected" || prev === "Audio Blocked - Click to Enable" ? "Audio Ready" : prev));
+      } else {
+        setAudioBlocked(true);
+        setMonitorAudioStatus("Audio Blocked - Click to Enable");
+      }
+      return audioCtxRef.current;
+    } catch (e) {
+      setAudioBlocked(true);
+      setMonitorAudioStatus("Audio Blocked - Click to Enable");
+      return null;
+    }
+  };
 
   // Synchronize voice state and hold refs
   useEffect(() => {
@@ -170,6 +200,14 @@ export default function Voice() {
 
   const stopAudioPlayback = () => {
     audioQueueRef.current = [];
+    if (currentSourceRef.current) {
+      try {
+        currentSourceRef.current.onended = null;
+        currentSourceRef.current.stop();
+        currentSourceRef.current.disconnect();
+      } catch (e) {}
+      currentSourceRef.current = null;
+    }
     if (currentAudioRef.current) {
       try {
         currentAudioRef.current.pause();
@@ -266,19 +304,149 @@ export default function Voice() {
     }, 450);
   };
 
-  const playContinuousAudio = (base64Audio) => {
-    if (isOnHoldRef.current || !base64Audio) return;
+  const _resolveMonitorAudioMime = (b64, explicitMime) => {
+    if (explicitMime) return explicitMime;
+    if (typeof b64 === "string" && b64.startsWith("UklGR")) return "audio/wav";
+    return "audio/mpeg";
+  };
 
-    // Clear any previous audio queue and stop current audio
-    audioQueueRef.current = [];
-    if (currentAudioRef.current) {
-      try {
-        currentAudioRef.current.pause();
-        currentAudioRef.current.currentTime = 0;
-      } catch (e) {}
-      currentAudioRef.current = null;
+  const _payloadToBytes = async (rawPayload) => {
+    if (!rawPayload) return { bytes: null, payloadType: "empty" };
+    if (rawPayload instanceof ArrayBuffer) {
+      return { bytes: new Uint8Array(rawPayload), payloadType: "ArrayBuffer" };
+    }
+    if (rawPayload instanceof Uint8Array) {
+      return { bytes: rawPayload, payloadType: "Uint8Array" };
+    }
+    if (typeof Blob !== "undefined" && rawPayload instanceof Blob) {
+      const ab = await rawPayload.arrayBuffer();
+      return { bytes: new Uint8Array(ab), payloadType: "Blob" };
+    }
+    if (typeof rawPayload === "string") {
+      const clean = rawPayload.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, "").trim();
+      const bin = atob(clean);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return { bytes, payloadType: "base64" };
+    }
+    return { bytes: null, payloadType: typeof rawPayload };
+  };
+
+  const _playDecodedOrBlob = async (item) => {
+    const meta = item || {};
+    const rawAudio = meta.audio;
+    const mimeType = _resolveMonitorAudioMime(typeof rawAudio === "string" ? rawAudio : "", meta.mime_type);
+    const { bytes, payloadType } = await _payloadToBytes(rawAudio);
+    const byteCount = bytes ? bytes.byteLength : 0;
+    const baseMetaStr = `session_id=${meta.conversation_id || ''} turn_id=${meta.turn_id || ''} message_id=${meta.message_id || ''} chunk_index=${meta.chunk_index ?? 0} payload_type=${payloadType} mime_type=${mimeType} byte_count=${byteCount}`;
+
+    if (!bytes || byteCount < 44) {
+      console.error(`[MONITOR_AUDIO_PLAYBACK_ERROR] ${baseMetaStr} duration_ms=0 reason=invalid_or_empty_payload`);
+      setMonitorAudioStatus("Playback Error");
+      return false;
     }
 
+    if (mimeType === "audio/wav") {
+      const riff = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+      const wave = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+      if (riff !== "RIFF" || wave !== "WAVE") {
+        console.error(`[MONITOR_AUDIO_PLAYBACK_ERROR] ${baseMetaStr} duration_ms=0 reason=invalid_wav_header`);
+        setMonitorAudioStatus("Playback Error");
+        return false;
+      }
+    }
+    console.log(`[MONITOR_AUDIO_VALIDATED] ${baseMetaStr} duration_ms=0`);
+    console.log(`[MONITOR_AUDIO_PAYLOAD_VALIDATED] ${baseMetaStr} duration_ms=0`);
+
+    const ctx = await ensureAudioContextUnlocked();
+    if (ctx && ctx.state === "running") {
+      try {
+        console.log(`[MONITOR_AUDIO_DECODE_STARTED] ${baseMetaStr} duration_ms=0`);
+        const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        const durationMs = Math.round((audioBuffer.duration || 0) * 1000);
+        console.log(`[MONITOR_AUDIO_DECODED] ${baseMetaStr} duration_ms=${durationMs}`);
+        console.log(`[MONITOR_AUDIO_DECODE_COMPLETED] ${baseMetaStr} duration_ms=${durationMs}`);
+
+        return await new Promise((resolve) => {
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(ctx.destination);
+          currentSourceRef.current = source;
+          setMonitorAudioStatus("Playing");
+          console.log(`[MONITOR_AUDIO_PLAY_STARTED] ${baseMetaStr} duration_ms=${durationMs}`);
+          source.onended = () => {
+            if (currentSourceRef.current === source) currentSourceRef.current = null;
+            console.log(`[MONITOR_AUDIO_PLAY_COMPLETED] ${baseMetaStr} duration_ms=${durationMs}`);
+            resolve(true);
+          };
+          source.start(0);
+        });
+      } catch (decodeErr) {
+        console.warn(`[MONITOR_AUDIO_DECODE_FAILED] ${baseMetaStr} duration_ms=0 error=${decodeErr?.message || decodeErr}`);
+      }
+    }
+
+    return await new Promise((resolve) => {
+      try {
+        console.log(`[MONITOR_AUDIO_DECODE_STARTED] ${baseMetaStr} duration_ms=0 fallback=HTMLAudioBlob`);
+        const blob = new Blob([bytes], { type: mimeType });
+        const blobUrl = URL.createObjectURL(blob);
+        const audio = new Audio(blobUrl);
+        currentAudioRef.current = audio;
+
+        const cleanup = (didComplete) => {
+          URL.revokeObjectURL(blobUrl);
+          if (currentAudioRef.current === audio) currentAudioRef.current = null;
+          resolve(didComplete);
+        };
+
+        audio.onloadedmetadata = () => {
+          const durationMs = Number.isFinite(audio.duration) ? Math.round(audio.duration * 1000) : 0;
+          console.log(`[MONITOR_AUDIO_DECODED] ${baseMetaStr} duration_ms=${durationMs}`);
+        console.log(`[MONITOR_AUDIO_DECODE_COMPLETED] ${baseMetaStr} duration_ms=${durationMs}`);
+        };
+        audio.onplaying = () => {
+          const durationMs = Number.isFinite(audio.duration) ? Math.round(audio.duration * 1000) : 0;
+          setMonitorAudioStatus("Playing");
+          console.log(`[MONITOR_AUDIO_PLAY_STARTED] ${baseMetaStr} duration_ms=${durationMs}`);
+        };
+        audio.onended = () => {
+          const durationMs = Number.isFinite(audio.duration) ? Math.round(audio.duration * 1000) : 0;
+          console.log(`[MONITOR_AUDIO_PLAY_COMPLETED] ${baseMetaStr} duration_ms=${durationMs}`);
+          cleanup(true);
+        };
+        audio.onerror = (err) => {
+          console.error(`[MONITOR_AUDIO_PLAYBACK_ERROR] ${baseMetaStr} duration_ms=0`, err);
+          setMonitorAudioStatus("Playback Error");
+          cleanup(false);
+        };
+        audio.play().catch((err) => {
+          console.warn(`[MONITOR_AUDIO_PLAYBACK_ERROR] ${baseMetaStr} duration_ms=0`, err);
+          if (err && err.name === "NotAllowedError") {
+            setAudioBlocked(true);
+            setMonitorAudioStatus("Audio Blocked - Click to Enable");
+          } else {
+            setMonitorAudioStatus("Playback Error");
+          }
+          cleanup(false);
+        });
+      } catch (err) {
+        console.error(`[MONITOR_AUDIO_PLAYBACK_ERROR] ${baseMetaStr} duration_ms=0`, err);
+        setMonitorAudioStatus("Playback Error");
+        resolve(false);
+      }
+    });
+  };
+
+  const playContinuousAudio = async (audioPayload) => {
+    const isObj = audioPayload && typeof audioPayload === "object";
+    const meta = isObj ? audioPayload : { audio: audioPayload };
+    if (isOnHoldRef.current || !meta.audio) return;
+    if (activeSessionIdRef.current && meta.conversation_id && meta.conversation_id !== activeSessionIdRef.current) {
+      return;
+    }
+
+    stopAudioPlayback();
     isPlayingQueueRef.current = true;
     setIsAiSpeaking(true);
     isAiSpeakingRef.current = true;
@@ -289,8 +457,6 @@ export default function Voice() {
         wsRef.current.send(JSON.stringify({ type: "playback_started", timestamp: Date.now() }));
       } catch (e) {}
     }
-
-    // Immediately isolate microphone while AI is speaking
     if (recognitionRef.current && isRecognitionActiveRef.current) {
       try {
         recognitionRef.current.abort();
@@ -298,39 +464,25 @@ export default function Voice() {
       isRecognitionActiveRef.current = false;
     }
 
-    const audioSrc = `data:audio/mp3;base64,${base64Audio}`;
-    const audio = new Audio(audioSrc);
-    currentAudioRef.current = audio;
-
-    const handlePlaybackEnd = () => {
-      currentAudioRef.current = null;
-      isPlayingQueueRef.current = false;
-      setIsAiSpeaking(false);
-      isAiSpeakingRef.current = false;
-      lastAiSpeechEndedTimeRef.current = Date.now();
+    const didComplete = await _playDecodedOrBlob(meta);
+    isPlayingQueueRef.current = false;
+    setIsAiSpeaking(false);
+    isAiSpeakingRef.current = false;
+    lastAiSpeechEndedTimeRef.current = Date.now();
+    if (didComplete) {
+      setMonitorAudioStatus("Playback Completed");
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         try {
-          wsRef.current.send(JSON.stringify({ type: "playback_completed", timestamp: Date.now() }));
+          wsRef.current.send(JSON.stringify({ type: "playback_completed", timestamp: Date.now(), turn_id: meta.turn_id, message_id: meta.message_id }));
         } catch (e) {}
       }
-      if (!isOnHoldRef.current) {
-        resumeRecognitionSafely();
-      }
-    };
-
-    audio.onended = handlePlaybackEnd;
-    audio.onerror = (err) => {
-      console.warn("Continuous audio playback error:", err);
-      handlePlaybackEnd();
-    };
-
-    audio.play().catch((err) => {
-      console.warn("Continuous audio play() interrupted or blocked:", err);
-      handlePlaybackEnd();
-    });
+    }
+    if (!isOnHoldRef.current) {
+      resumeRecognitionSafely();
+    }
   };
 
-  const playAudioQueue = () => {
+  const playAudioQueue = async () => {
     if (isPlayingQueueRef.current || audioQueueRef.current.length === 0 || isOnHoldRef.current) return;
 
     isPlayingQueueRef.current = true;
@@ -351,76 +503,45 @@ export default function Voice() {
       isRecognitionActiveRef.current = false;
     }
 
-    const nextBase64 = audioQueueRef.current.shift();
-    const audioSrc = `data:audio/mp3;base64,${nextBase64}`;
-    const audio = new Audio(audioSrc);
-    currentAudioRef.current = audio;
+    let lastMeta = {};
+    let anyCompleted = false;
+    while (audioQueueRef.current.length > 0 && !isOnHoldRef.current) {
+      const nextItem = audioQueueRef.current.shift();
+      lastMeta = nextItem && typeof nextItem === "object" ? nextItem : { audio: nextItem };
+      const ok = await _playDecodedOrBlob(lastMeta);
+      if (ok) anyCompleted = true;
+    }
 
-    audio.onended = () => {
-      currentAudioRef.current = null;
-      isPlayingQueueRef.current = false;
-
-      if (audioQueueRef.current.length > 0 && !isOnHoldRef.current) {
-        playAudioQueue();
-      } else {
-        setIsAiSpeaking(false);
-        isAiSpeakingRef.current = false;
-        lastAiSpeechEndedTimeRef.current = Date.now();
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          try {
-            wsRef.current.send(JSON.stringify({ type: "playback_completed", timestamp: Date.now() }));
-          } catch (e) {}
-        }
-        if (!isOnHoldRef.current) {
-          resumeRecognitionSafely();
-        }
+    isPlayingQueueRef.current = false;
+    setIsAiSpeaking(false);
+    isAiSpeakingRef.current = false;
+    lastAiSpeechEndedTimeRef.current = Date.now();
+    if (anyCompleted) {
+      setMonitorAudioStatus("Playback Completed");
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: "playback_completed", timestamp: Date.now(), turn_id: lastMeta.turn_id, message_id: lastMeta.message_id }));
+        } catch (e) {}
       }
-    };
-
-    audio.onerror = () => {
-      currentAudioRef.current = null;
-      isPlayingQueueRef.current = false;
-      if (audioQueueRef.current.length > 0 && !isOnHoldRef.current) {
-        playAudioQueue();
-      } else {
-        setIsAiSpeaking(false);
-        isAiSpeakingRef.current = false;
-        lastAiSpeechEndedTimeRef.current = Date.now();
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          try {
-            wsRef.current.send(JSON.stringify({ type: "playback_completed", timestamp: Date.now() }));
-          } catch (e) {}
-        }
-        if (!isOnHoldRef.current) {
-          resumeRecognitionSafely();
-        }
-      }
-    };
-
-    audio.play().catch((err) => {
-      console.warn("Audio playback error:", err);
-      currentAudioRef.current = null;
-      isPlayingQueueRef.current = false;
-      if (audioQueueRef.current.length > 0 && !isOnHoldRef.current) {
-        playAudioQueue();
-      } else {
-        setIsAiSpeaking(false);
-        isAiSpeakingRef.current = false;
-        lastAiSpeechEndedTimeRef.current = Date.now();
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          try {
-            wsRef.current.send(JSON.stringify({ type: "playback_completed", timestamp: Date.now() }));
-          } catch (e) {}
-        }
-        if (!isOnHoldRef.current) {
-          resumeRecognitionSafely();
-        }
-      }
-    });
+    }
+    if (!isOnHoldRef.current) {
+      resumeRecognitionSafely();
+    }
   };
 
-  const enqueueAudio = (base64Audio) => {
-    audioQueueRef.current.push(base64Audio);
+  const enqueueAudio = (audioPayload) => {
+    const isObj = audioPayload && typeof audioPayload === "object";
+    const meta = isObj ? audioPayload : { audio: audioPayload };
+    if (activeSessionIdRef.current && meta.conversation_id && meta.conversation_id !== activeSessionIdRef.current) {
+      return;
+    }
+    if (meta.turn_id && currentMessageIdRef.current && meta.message_id && meta.message_id !== currentMessageIdRef.current) {
+      audioQueueRef.current = audioQueueRef.current.filter(
+        (item) => !(item && typeof item === "object" && item.message_id && item.message_id !== meta.message_id)
+      );
+    }
+    audioQueueRef.current.push(meta);
+    console.log(`[MONITOR_AUDIO_QUEUE_ADDED] session_id=${meta.conversation_id || ''} turn_id=${meta.turn_id || ''} message_id=${meta.message_id || ''} chunk_index=${meta.chunk_index ?? 0} payload_type=${typeof meta.audio} mime_type=${meta.mime_type || ''} byte_count=${meta.byte_count || 0} queue_len=${audioQueueRef.current.length}`);
     playAudioQueue();
   };
 
@@ -541,6 +662,9 @@ export default function Voice() {
               : "No Active Document"
           }));
         } else if (data.type === "call_started") {
+          activeSessionIdRef.current = data.session_id || null;
+          stopAudioPlayback();
+          setMonitorAudioStatus("Audio Ready");
           setActiveDocInfo(prev => ({
             ...prev,
             id: data.document_id,
@@ -644,11 +768,13 @@ export default function Voice() {
             return { ...prev, ai_response: cleanText };
           });
         } else if (data.type === "audio_chunk") {
+          console.log(`[MONITOR_AUDIO_RECEIVED] session_id=${data.conversation_id || ''} turn_id=${data.turn_id || ''} message_id=${data.message_id || ''} chunk_index=${data.chunk_index ?? 0} codec=${data.codec || ''} sample_rate=${data.sample_rate || ''} mime_type=${data.mime_type || ''} byte_count=${data.byte_count || (data.audio ? data.audio.length : 0)}`);
           console.log(`[DIAG_STAGE_E_WS_PAYLOAD] event_type=audio_chunk chunk_index=${data.chunk_index ?? ''} has_audio=${Boolean(data.audio)} text_len=${(data.text || '').length}`);
           if (data.audio) {
-            enqueueAudio(data.audio);
+            enqueueAudio(data);
           }
         } else if (data.type === "audio") {
+          console.log(`[MONITOR_AUDIO_RECEIVED] session_id=${data.conversation_id || ''} turn_id=${data.turn_id || ''} message_id=${data.message_id || ''} chunk_index=${data.chunk_index ?? 0} codec=${data.codec || ''} sample_rate=${data.sample_rate || ''} mime_type=${data.mime_type || ''} byte_count=${data.byte_count || (data.audio ? data.audio.length : 0)}`);
           const audioMsgId = data.message_id || data.text;
           if (audioMsgId && playedAudioMessageIdsRef.current.has(audioMsgId)) {
             console.warn("[AUDIO DEDUP] Audio for message already played/enqueued:", audioMsgId);
@@ -662,7 +788,7 @@ export default function Voice() {
             }
           }
           if (data.audio) {
-            playContinuousAudio(data.audio);
+            playContinuousAudio(data);
           }
           if (data.text) {
             const cleanAudioText = cleanAndDeduplicateResponse(data.text || "");
@@ -848,7 +974,8 @@ export default function Voice() {
         wsRef.current.send(JSON.stringify({ type: "stop_call" }));
       }
     } else {
-      // Starting new call
+      // Starting new call: unlock browser AudioContext directly on user click gesture
+      ensureAudioContextUnlocked();
       setMicError(null);
 
       // Validate active RAG document before initiating
@@ -942,6 +1069,27 @@ export default function Voice() {
               ● {status.toUpperCase()}
             </Badge>
             {getStateBadge()}
+            <Badge color={monitorAudioStatus === "Playing" ? "blue" : monitorAudioStatus === "Playback Error" || audioBlocked ? "red" : "green"}>
+              🔊 {monitorAudioStatus}
+            </Badge>
+            {audioBlocked && (
+              <button
+                type="button"
+                onClick={ensureAudioContextUnlocked}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: "999px",
+                  border: "none",
+                  background: "#ef4444",
+                  color: "#fff",
+                  fontSize: "12px",
+                  fontWeight: 700,
+                  cursor: "pointer"
+                }}
+              >
+                Enable Audio / Unmute
+              </button>
+            )}
             {callData.rag_source && callData.rag_source !== "No Active Document" && (
               <Badge color="purple">
                 📄 {callData.rag_source}

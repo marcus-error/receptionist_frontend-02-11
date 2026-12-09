@@ -198,11 +198,23 @@ export function decodeTranscriptHtmlEntities(str) {
   return text.trim();
 }
 
+export function matchesCallIdentifier(callObj, incomingCallId) {
+  if (!incomingCallId) return true;
+  if (!callObj) return false;
+  const target = String(incomingCallId).trim();
+  const candidates = [callObj.call_sid, callObj.call_id, callObj.id]
+    .filter(v => v !== undefined && v !== null && String(v).trim() !== "")
+    .map(v => String(v).trim());
+  if (candidates.length === 0) return true;
+  return candidates.includes(target);
+}
+
 // ── Normalized Live Call Event Parser (Metadata-Driven) ────────
 export function normalizeLiveCallEvent(data) {
   if (!data) return null;
-  const call_id = data.call_id || data.call_sid || "";
-  const utterance_id = data.utterance_id || "";
+  const call_id = String(data.call_id || data.call_sid || data.id || "").trim();
+  const utterance_id = String(data.utterance_id || "").trim();
+  const response_id = String(data.response_id || "").trim();
   const event_type = data.type || data.event_type || "";
   const rawText = data.text || "";
   const text = decodeTranscriptHtmlEntities(rawText);
@@ -239,6 +251,7 @@ export function normalizeLiveCallEvent(data) {
   return {
     call_id,
     utterance_id,
+    response_id,
     source,
     audio_source: data.audio_source || (isAi ? "AI_TTS" : "CUSTOMER_RTP"),
     speaker,
@@ -564,11 +577,21 @@ export function CallProvider({ children }) {
     });
 
     // ── Unified Transcripts & Live Conversation Stream ─────────────
+    const _seenTranscriptKeys = new Set();
     const handleTranscriptEvent = (data) => {
       const event = normalizeLiveCallEvent(data);
       if (!event) return;
 
-      console.log(`[LIVE_EVENT] call_id=${event.call_id} event_type=${event.event_type} source=${event.source} speaker=${event.speaker} utterance_id=${event.utterance_id}`);
+      const dedupKey = `${event.call_id}|${event.utterance_id}|${event.response_id}|${event.event_type}|${event.text}`;
+      if (!event.is_partial && _seenTranscriptKeys.has(dedupKey)) {
+        return;
+      }
+      _seenTranscriptKeys.add(dedupKey);
+      if (_seenTranscriptKeys.size > 300) {
+        _seenTranscriptKeys.delete(_seenTranscriptKeys.values().next().value);
+      }
+
+      console.log(`[LIVE_MONITOR_EVENT_RECEIVED] call_id=${event.call_id} event_type=${event.event_type} source=${event.source} speaker=${event.speaker} utterance_id=${event.utterance_id} response_id=${event.response_id}`);
 
       setActiveCall(prev => {
         if (!prev) {
@@ -576,6 +599,7 @@ export function CallProvider({ children }) {
             setCallState("in-progress");
             return {
               call_sid: event.call_id,
+              call_id: event.call_id,
               status: "in-progress",
               caller_said: event.role === "customer" ? event.text : "",
               ai_response: event.role === "assistant" ? event.text : "",
@@ -584,7 +608,8 @@ export function CallProvider({ children }) {
           }
           return null;
         }
-        if (event.call_id && prev.call_sid && event.call_id !== prev.call_sid) {
+        if (!matchesCallIdentifier(prev, event.call_id)) {
+          console.log(`[LIVE_MONITOR_CALL_MISMATCH] active=${prev.call_sid || prev.call_id} incoming=${event.call_id}`);
           return prev;
         }
         return {
@@ -731,20 +756,16 @@ export function CallProvider({ children }) {
       });
     };
 
-    newSocket.on("transcript_event", handleTranscriptEvent);
-    newSocket.on("call_transcript", handleTranscriptEvent);
-    newSocket.on("customer_transcript", handleTranscriptEvent);
-    newSocket.on("ai_chunk", handleTranscriptEvent);
-
-    // ── AI Response text & metadata (Telemetery + chat history) ──
-    newSocket.on("ai_response", (data) => {
+    const handleAiResponseEvent = (data) => {
       if (!data) return;
       handleTranscriptEvent(data);
       const text = data.text ? data.text.trim() : "";
+      const incomingId = data.call_id || data.call_sid || data.id || "";
       if (text) {
         setLatestUtterance(text);
         setActiveCall(prev => {
           if (!prev) return null;
+          if (!matchesCallIdentifier(prev, incomingId)) return prev;
           return {
             ...prev,
             ai_response: text,
@@ -755,7 +776,19 @@ export function CallProvider({ children }) {
           };
         });
       }
-    });
+    };
+
+    newSocket.off("transcript_event");
+    newSocket.off("call_transcript");
+    newSocket.off("customer_transcript");
+    newSocket.off("ai_chunk");
+    newSocket.off("ai_response");
+
+    newSocket.on("transcript_event", handleTranscriptEvent);
+    newSocket.on("call_transcript", handleTranscriptEvent);
+    newSocket.on("customer_transcript", handleTranscriptEvent);
+    newSocket.on("ai_chunk", handleTranscriptEvent);
+    newSocket.on("ai_response", handleAiResponseEvent);
 
     // ── 🔊 Audio Streaming (AI Speech Laptop Monitor ONLY) ──
     const handleAiAudioChunk = async (data) => {
@@ -841,6 +874,13 @@ export function CallProvider({ children }) {
     setSocket(newSocket);
 
     return () => {
+      newSocket.off("transcript_event", handleTranscriptEvent);
+      newSocket.off("call_transcript", handleTranscriptEvent);
+      newSocket.off("customer_transcript", handleTranscriptEvent);
+      newSocket.off("ai_chunk", handleTranscriptEvent);
+      newSocket.off("ai_response", handleAiResponseEvent);
+      newSocket.off("call_ended", handleCallEnded);
+      newSocket.off("CALL_ENDED", handleCallEnded);
       newSocket.disconnect();
       audio.pause();
       _audioQueue = [];
