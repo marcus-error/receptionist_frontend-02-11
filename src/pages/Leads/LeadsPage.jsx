@@ -108,12 +108,17 @@ const LeadsPage = () => {
 
   const handleAddLead = async (e) => {
     e.preventDefault();
+    const digits = String(newLead.phone || "").replace(/\D/g, "");
+    if (digits.length !== 10 || new Set(digits).size <= 1) {
+      alert("Please enter a valid 10-digit phone number.");
+      return;
+    }
     try {
       const payload = {
         leads: [
           {
             name: newLead.name,
-            phone: newLead.phone,
+            phone: digits,
             call_time: new Date(newLead.call_time).toISOString(),
             script: newLead.script
           }
@@ -156,15 +161,18 @@ const LeadsPage = () => {
       skipEmptyLines: true,
       complete: async (results) => {
         const parsedData = results.data;
-        const uploadedLeads = parsedData.map(row => ({
-          name: row.name || row.Name || row.NAME || '',
-          phone: row.phone || row.Phone || row.PHONE || '',
-          call_time: new Date(row.call_time || row.Date || row.time || Date.now()).toISOString(),
-          script: row.script || row.Script || row.SCRIPT || ''
-        })).filter(l => l.phone); // Filter out rows without phone numbers
+        const uploadedLeads = parsedData.map(row => {
+          const digits = String(row.phone || row.Phone || row.PHONE || '').replace(/\D/g, '');
+          return {
+            name: row.name || row.Name || row.NAME || '',
+            phone: digits,
+            call_time: new Date(row.call_time || row.Date || row.time || Date.now()).toISOString(),
+            script: row.script || row.Script || row.SCRIPT || ''
+          };
+        }).filter(l => l.phone.length === 10 && new Set(l.phone).size > 1);
 
         if (uploadedLeads.length === 0) {
-          alert("No valid leads found in CSV. Make sure you have a 'phone' column.");
+          alert("No valid 10-digit phone numbers found in CSV. Make sure you have a 'phone' column with 10-digit numbers.");
           return;
         }
 
@@ -486,9 +494,12 @@ const LeadsPage = () => {
                 <input 
                   type="tel" 
                   required 
+                  maxLength={10}
+                  pattern="\d{10}"
+                  title="Enter a valid 10-digit phone number"
                   value={newLead.phone} 
-                  onChange={e => setNewLead({...newLead, phone: e.target.value})}
-                  placeholder="e.g. +1234567890"
+                  onChange={e => setNewLead({...newLead, phone: e.target.value.replace(/\D/g, '').slice(0, 10)})}
+                  placeholder="e.g. 9876543210"
                 />
               </div>
 

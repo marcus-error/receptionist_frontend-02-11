@@ -177,7 +177,7 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
   const location = useLocation();
   const isDemoMode = Boolean(isDemoProp || location?.pathname?.startsWith("/demo"));
 
-  const { activeCall, callState, conversationHistory = [], setConversationHistory, declineCall } = useCall();
+  const { activeCall, setActiveCall, callState, setCallState, conversationHistory = [], setConversationHistory, declineCall } = useCall();
   const [dbCall, setDbCall] = useState(null);
   const [loading, setLoading] = useState(true);
   const [liveElapsed, setLiveElapsed] = useState(0);
@@ -203,7 +203,7 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
 
   const dialogueStreamRef = useRef(null);
 
-  const isLive = Boolean(activeCall && (callState === "in-progress" || callState === "connected"));
+  const isLive = Boolean(activeCall && (callState === "in-progress" || callState === "connected" || callState === "on-hold" || activeCall.status === "on-hold"));
   const callData = isLive ? activeCall : null;
 
   // Live SIP Trunk registration / connection check
@@ -284,11 +284,11 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
   const rawCustomerName = isLive ? getCustomerName(activeCall) : (getCustomerName(dbCall) || "");
   const customerPhone = isDemoMode
     ? maskPhone(rawCustomerPhone)
-    : (rawCustomerPhone || (isLive ? "Incoming Caller" : (dbCall ? "Past Caller" : "Standby")));
+    : (rawCustomerPhone || (isLive ? "Incoming Caller" : (dbCall ? "Past Caller" : "No Active Call")));
   const customerName = isDemoMode ? maskName(rawCustomerName) : rawCustomerName;
 
   // Business Name and dynamic SIP Trunk URI (without dummy fallbacks)
-  const businessName = activeCall?.organization_name || dbCall?.organization_name || user?.organization_name || "AI Receptionist";
+  const businessName = activeCall?.organization_name || dbCall?.organization_name || user?.organization_name || "Not Available";
   const rawSipTrunk = activeCall?.sip_trunk || dbCall?.sip_trunk || sipTrunkUri || "";
   const cleanSipTrunk = (rawSipTrunk && !rawSipTrunk.includes("callzenza.local")) ? rawSipTrunk : "";
 
@@ -322,7 +322,7 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
               role: isCust ? "customer" : "assistant",
               speaker: isCust ? "customer" : "ai",
               source: isCust ? "CUSTOMER" : "AI",
-              text: m.text || m.message || "",
+              text: m.text || m.content || m.message || "",
               is_partial: false,
               timestamp: formatCallTime(m.timestamp || dbCall.created_at)
             };
@@ -371,9 +371,10 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
       return;
     }
 
-    const startTimestamp = activeCall?.start_time
-      ? (typeof activeCall.start_time === "number" ? activeCall.start_time : new Date(activeCall.start_time).getTime())
-      : (activeCall?.created_at ? new Date(activeCall.created_at).getTime() : Date.now());
+    const startRaw = activeCall?.answered_at || activeCall?.start_time || activeCall?.created_at;
+    const startTimestamp = startRaw
+      ? (typeof startRaw === "number" ? startRaw : new Date(startRaw).getTime())
+      : Date.now();
 
     const updateTimer = () => {
       const now = Date.now();
@@ -384,30 +385,37 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
     updateTimer();
     const interval = setInterval(updateTimer, 1000);
     return () => clearInterval(interval);
-  }, [isLive, activeCall?.start_time, activeCall?.created_at]);
+  }, [isLive, activeCall?.answered_at, activeCall?.start_time, activeCall?.created_at]);
 
   const formattedDuration = useMemo(() => {
     if (isLive) {
       return formatDurationClock(liveElapsed);
     }
+    if (dbCall?.duration && dbCall.duration !== "00:00") {
+      return formatDurationClock(parseDurationSeconds(dbCall.duration));
+    }
+    if (dbCall?.answered_at && dbCall?.ended_at) {
+      const diff = Math.max(0, Math.floor((new Date(dbCall.ended_at).getTime() - new Date(dbCall.answered_at).getTime()) / 1000));
+      return formatDurationClock(diff);
+    }
     if (dbCall?.duration) {
       return formatDurationClock(parseDurationSeconds(dbCall.duration));
     }
     return "00:00:00";
-  }, [isLive, liveElapsed, dbCall?.duration]);
+  }, [isLive, liveElapsed, dbCall?.duration, dbCall?.answered_at, dbCall?.ended_at]);
 
   // Call Start Time
   const displayStartTime = useMemo(() => {
     if (isLive) {
-      const val = activeCall?.created_at || activeCall?.start_time;
+      const val = activeCall?.answered_at || activeCall?.created_at || activeCall?.start_time;
       if (val) return formatCallTime(val);
-      return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      return "--:--:--";
     }
-    if (dbCall?.created_at) {
-      return formatCallTime(dbCall.created_at);
+    if (dbCall?.answered_at || dbCall?.created_at) {
+      return formatCallTime(dbCall.answered_at || dbCall.created_at);
     }
     return "--:--:--";
-  }, [isLive, activeCall?.created_at, activeCall?.start_time, dbCall?.created_at]);
+  }, [isLive, activeCall?.answered_at, activeCall?.created_at, activeCall?.start_time, dbCall?.answered_at, dbCall?.created_at]);
 
   const currentPhase = isLive ? (activeCall?.phase || "speaking") : "standby";
 
@@ -427,35 +435,93 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
     }
   }, [isSuperAdmin]);
 
-  // Load latest call from DB
+  // Load active call (for refresh/reconnect recovery) and latest completed call from DB
+  const wasLiveRef = useRef(false);
   useEffect(() => {
+    let isMounted = true;
     async function loadCall() {
       try {
         setLoading(true);
-        const data = await callService.getLatest("Inbound", selectedOrg || null);
-        setDbCall(data);
+        const [activeData, latestData] = await Promise.all([
+          callService.getActive("Inbound", selectedOrg || null).catch(() => null),
+          callService.getLatest("Inbound", selectedOrg || null).catch(() => null),
+        ]);
+        if (!isMounted) return;
+        setDbCall(latestData);
+
+        if (activeData && activeData.call_sid) {
+          setActiveCall(prev => prev || activeData);
+          if (setCallState) setCallState(activeData.status || "in-progress");
+          setIsHolding(Boolean(activeData.is_on_hold));
+          setIsMuted(Boolean(activeData.is_muted));
+          if (Array.isArray(activeData.messages) && activeData.messages.length > 0 && setConversationHistory) {
+            setConversationHistory(prev => (prev && prev.length > 0 ? prev : activeData.messages.map((m, idx) => {
+              const isCust = m.role === "user" || m.role === "customer" || m.speaker === "customer";
+              return {
+                id: m.id || `active_${idx}`,
+                utterance_id: m.utterance_id || `active_${idx}`,
+                role: isCust ? "customer" : "assistant",
+                speaker: isCust ? "customer" : "ai",
+                source: isCust ? "CUSTOMER" : "AI",
+                text: m.text || m.content || m.message || "",
+                timestamp: m.timestamp || activeData.answered_at || activeData.created_at,
+              };
+            })));
+          }
+        }
       } catch (err) {
         console.error("Failed to load live call details:", err);
       } finally {
-        setLoading(false);
+        if (isMounted) setLoading(false);
       }
     }
     loadCall();
+    return () => { isMounted = false; };
   }, [selectedOrg]);
 
+  // Re-fetch latest completed call when an active call ends
+  useEffect(() => {
+    if (wasLiveRef.current && !isLive) {
+      callService.getLatest("Inbound", selectedOrg || null)
+        .then(data => setDbCall(data))
+        .catch(() => {});
+    }
+    wasLiveRef.current = isLive;
+  }, [isLive, selectedOrg]);
+
   // Call Control Handlers
-  const handleHoldToggle = () => {
+  const handleHoldToggle = async () => {
     if (isDemoMode) {
       alert("Call hold is restricted in public demo mode.");
       return;
     }
+    const callSid = activeCall?.call_sid || activeCall?.id;
+    if (isLive && callSid) {
+      try {
+        const res = await callService.toggleHold(callSid, selectedOrg || null);
+        setIsHolding(Boolean(res?.is_on_hold));
+        return;
+      } catch (err) {
+        console.warn("Hold toggle failed:", err);
+      }
+    }
     setIsHolding(prev => !prev);
   };
 
-  const handleMuteToggle = () => {
+  const handleMuteToggle = async () => {
     if (isDemoMode) {
       alert("Microphone muting is restricted in public demo mode.");
       return;
+    }
+    const callSid = activeCall?.call_sid || activeCall?.id;
+    if (isLive && callSid) {
+      try {
+        const res = await callService.toggleMute(callSid, selectedOrg || null);
+        setIsMuted(Boolean(res?.is_muted));
+        return;
+      } catch (err) {
+        console.warn("Mute toggle failed:", err);
+      }
     }
     setIsMuted(prev => !prev);
   };
@@ -468,9 +534,18 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
     setTransferTarget("");
   };
 
-  const handleSaveNote = (e) => {
+  const handleSaveNote = async (e) => {
     e.preventDefault();
     if (!callNote.trim()) return;
+    const callId = dbCall?.id || activeCall?.db_call_id || activeCall?.call_sid;
+    if (callId) {
+      try {
+        await callService.saveNote(callId, callNote.trim(), selectedOrg || null);
+      } catch (err) {
+        alert("Failed to save note: " + (err?.message || "Unknown error"));
+        return;
+      }
+    }
     setNoteSuccess(true);
     setTimeout(() => {
       setNoteSuccess(false);
@@ -897,7 +972,7 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
                   <span>Intent</span>
                 </div>
                 <div className="analysis-pill-badge pill-blue">
-                  {activeCall?.intent || dbCall?.intent || (isLive ? "General Inquiry" : "None")}
+                  {activeCall?.intent || dbCall?.intent || (isLive ? "Pending" : "Not Available")}
                 </div>
               </div>
 
@@ -908,7 +983,7 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
                   <span>Emotion</span>
                 </div>
                 <div className="analysis-pill-badge pill-green">
-                  {activeCall?.emotion || dbCall?.emotion || (isLive ? "Neutral" : "None")}
+                  {activeCall?.emotion || dbCall?.emotion || (isLive ? "Pending" : "Not Available")}
                 </div>
               </div>
 
@@ -919,7 +994,7 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
                   <span>Language</span>
                 </div>
                 <div className="analysis-pill-badge pill-purple">
-                  {activeCall?.language || dbCall?.language || (isLive ? "English" : "None")}
+                  {activeCall?.language || dbCall?.language || (isLive ? "Pending" : "Not Available")}
                 </div>
               </div>
 
@@ -931,9 +1006,9 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
                 </div>
                 <div
                   className="analysis-pill-badge dark-blue"
-                  title={activeCall?.rag_source || dbCall?.rag_source || (isLive ? "Active Knowledge Base" : "None")}
+                  title={activeCall?.rag_source || dbCall?.rag_source || (isLive ? "Pending" : "Not Available")}
                 >
-                  {activeCall?.rag_source || dbCall?.rag_source || (isLive ? "Active Knowledge Base" : "None")}
+                  {activeCall?.rag_source || dbCall?.rag_source || (isLive ? "Pending" : "Not Available")}
                 </div>
               </div>
             </div>
@@ -954,12 +1029,12 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
             {/* Stepper Progress Items on Left */}
             <div className="state-stepper-container">
               {/* Step 1: SIP Connection */}
-              <div className={`stepper-item-row ${isLive || isSipConnected || dbCall ? "completed" : "pending"}`}>
-                <div className={isLive || isSipConnected || dbCall ? "stepper-check-circle" : "stepper-idle-circle"}>
-                  {isLive || isSipConnected || dbCall ? "✓" : <span className="idle-inner-dot" />}
+              <div className={`stepper-item-row ${isLive || (dbCall && !String(dbCall.status || "").toLowerCase().includes("fail")) ? "completed" : "pending"}`}>
+                <div className={isLive || (dbCall && !String(dbCall.status || "").toLowerCase().includes("fail")) ? "stepper-check-circle" : "stepper-idle-circle"}>
+                  {isLive || (dbCall && !String(dbCall.status || "").toLowerCase().includes("fail")) ? "✓" : <span className="idle-inner-dot" />}
                 </div>
                 <span className="stepper-step-text">
-                  {isLive ? "SIP Call Connected" : (dbCall ? "SIP Call Completed" : (isSipConnected ? "SIP Trunk Connected" : "SIP Not Connected"))}
+                  {isLive ? "SIP Call Connected" : (dbCall ? (String(dbCall.status || "").toLowerCase().includes("fail") ? "SIP Call Failed" : "SIP Call Completed") : (isSipConnected ? "SIP Trunk Ready" : "SIP Not Connected"))}
                 </span>
               </div>
 
@@ -974,12 +1049,12 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
                   </span>
                 </div>
               ) : (
-                <div className={`stepper-item-row ${displayHistory.some(m => m.role === "customer" || m.speaker === "customer") || dbCall ? "completed" : "pending"}`}>
-                  <div className={displayHistory.some(m => m.role === "customer" || m.speaker === "customer") || dbCall ? "stepper-check-circle" : "stepper-idle-circle"}>
-                    {displayHistory.some(m => m.role === "customer" || m.speaker === "customer") || dbCall ? "✓" : <span className="idle-inner-dot" />}
+                <div className={`stepper-item-row ${displayHistory.some(m => m.role === "customer" || m.speaker === "customer") || Boolean(dbCall?.caller_said) ? "completed" : "pending"}`}>
+                  <div className={displayHistory.some(m => m.role === "customer" || m.speaker === "customer") || Boolean(dbCall?.caller_said) ? "stepper-check-circle" : "stepper-idle-circle"}>
+                    {displayHistory.some(m => m.role === "customer" || m.speaker === "customer") || Boolean(dbCall?.caller_said) ? "✓" : <span className="idle-inner-dot" />}
                   </div>
                   <span className="stepper-step-text">
-                    {displayHistory.some(m => m.role === "customer" || m.speaker === "customer") || dbCall ? "Speech-to-Text Transcribed" : "Speech-to-Text Ready"}
+                    {displayHistory.some(m => m.role === "customer" || m.speaker === "customer") || Boolean(dbCall?.caller_said) ? "Speech-to-Text Transcribed" : "Speech-to-Text Pending"}
                   </span>
                 </div>
               )}
@@ -995,12 +1070,12 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
                   </span>
                 </div>
               ) : (
-                <div className={`stepper-item-row ${displayHistory.some(m => m.role === "assistant" || m.speaker === "ai") || dbCall ? "completed" : "pending"}`}>
-                  <div className={displayHistory.some(m => m.role === "assistant" || m.speaker === "ai") || dbCall ? "stepper-check-circle" : "stepper-idle-circle"}>
-                    {displayHistory.some(m => m.role === "assistant" || m.speaker === "ai") || dbCall ? "✓" : <span className="idle-inner-dot" />}
+                <div className={`stepper-item-row ${displayHistory.some(m => m.role === "assistant" || m.speaker === "ai") || Boolean(dbCall?.ai_response) ? "completed" : "pending"}`}>
+                  <div className={displayHistory.some(m => m.role === "assistant" || m.speaker === "ai") || Boolean(dbCall?.ai_response) ? "stepper-check-circle" : "stepper-idle-circle"}>
+                    {displayHistory.some(m => m.role === "assistant" || m.speaker === "ai") || Boolean(dbCall?.ai_response) ? "✓" : <span className="idle-inner-dot" />}
                   </div>
                   <span className="stepper-step-text">
-                    {displayHistory.some(m => m.role === "assistant" || m.speaker === "ai") || dbCall ? "AI Response Generated" : "AI Response Engine Ready"}
+                    {displayHistory.some(m => m.role === "assistant" || m.speaker === "ai") || Boolean(dbCall?.ai_response) ? "AI Response Generated" : "AI Response Pending"}
                   </span>
                 </div>
               )}
@@ -1016,12 +1091,12 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
                   </span>
                 </div>
               ) : (
-                <div className={`stepper-item-row ${isLive ? "completed" : (dbCall ? "completed" : "pending")}`}>
-                  <div className={isLive || dbCall ? "stepper-check-circle" : "stepper-idle-circle"}>
-                    {isLive || dbCall ? "✓" : <span className="idle-inner-dot" />}
+                <div className={`stepper-item-row ${isLive ? "completed" : (dbCall && !String(dbCall.status || "").toLowerCase().includes("fail") ? "completed" : "pending")}`}>
+                  <div className={isLive || (dbCall && !String(dbCall.status || "").toLowerCase().includes("fail")) ? "stepper-check-circle" : "stepper-idle-circle"}>
+                    {isLive || (dbCall && !String(dbCall.status || "").toLowerCase().includes("fail")) ? "✓" : <span className="idle-inner-dot" />}
                   </div>
                   <span className="stepper-step-text">
-                    {isLive ? "Audio Streaming to Phone" : (dbCall ? "Call Session Completed" : "Ready for Inbound Calls")}
+                    {isLive ? "Audio Streaming to Phone" : (dbCall ? "Call Session Completed" : "Awaiting Inbound Calls")}
                   </span>
                 </div>
               )}
@@ -1054,7 +1129,7 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
                   </svg>
                 </div>
                 <span className="detail-tile-label">Call Type</span>
-                <strong className="detail-tile-value">{activeCall?.call_type || dbCall?.call_type || "Inbound"}</strong>
+                <strong className="detail-tile-value">{activeCall?.call_type || dbCall?.call_type || "--"}</strong>
               </div>
 
               {/* Tile 2: Call Status */}

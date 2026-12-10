@@ -71,6 +71,8 @@ export default function Dialer() {
   // Local active call state for manual outbound dialing
   const [localCall, setLocalCall] = useState(null);
   const [regStatus, setRegStatus] = useState(null);
+  const [sipConfig, setSipConfig] = useState(null);
+  const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [callHistory, setCallHistory] = useState([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [durationSec, setDurationSec] = useState(0);
@@ -114,6 +116,7 @@ export default function Dialer() {
   // ── Load registration status & call history on mount / org change ──
   useEffect(() => {
     setRegStatus(null);
+    setSipConfig(null);
     setCallHistory([]);
     if (user?.organization_id || user?.role === "super_admin") {
       fetchRegistrationStatus();
@@ -144,11 +147,18 @@ export default function Dialer() {
   }, [conversationHistory]);
 
   const fetchRegistrationStatus = async () => {
+    setRefreshingStatus(true);
     try {
-      const res = await telephonyService.getRegistrationStatus();
-      setRegStatus(res);
+      const [regRes, cfgRes] = await Promise.all([
+        telephonyService.getRegistrationStatus().catch(() => null),
+        telephonyService.getSipConfig(true).catch(() => null),
+      ]);
+      if (regRes) setRegStatus(regRes);
+      if (cfgRes) setSipConfig(cfgRes);
     } catch (err) {
       console.error("Failed to load registration status:", err);
+    } finally {
+      setRefreshingStatus(false);
     }
   };
 
@@ -350,31 +360,60 @@ export default function Dialer() {
             <Phone size={24} style={{ color: "var(--accent)" }} /> MicroSIP Softphone Dialer
           </h1>
           <p className="dialer-header-subtitle">
-            Outbound PSTN Calling &amp; AI Campaigns via Local SIP Trunk (`49.249.142.147`)
+            Outbound PSTN Calling &amp; AI Campaigns via{" "}
+            {regStatus?.sip_host || sipConfig?.sip_host || sipConfig?.sip_server
+              ? `SIP Trunk (${regStatus?.sip_host || sipConfig?.sip_host || sipConfig?.sip_server})`
+              : "Organization SIP Trunk"}
           </p>
         </div>
 
         <div style={{ display: "flex", gap: "12px", alignItems: "center" }}>
-          <Badge color={regStatus?.status === "registered" ? "green" : "yellow"}>
-            {regStatus?.status === "registered"
-              ? `🟢 Registered (${regStatus.sip_username || "09410697548"}@${regStatus.sip_host || "49.249.142.147"})`
-              : "🟡 SIP Trunk Standby"}
-          </Badge>
+          {(() => {
+            const effStatus = regStatus?.status;
+            const host = regStatus?.sip_host || sipConfig?.sip_host || sipConfig?.sip_server;
+            const uname = regStatus?.sip_username || sipConfig?.sip_username;
+            let badgeColor = "yellow";
+            let badgeText = "🟡 SIP Trunk Standby";
+            if (effStatus === "registered") {
+              badgeColor = "green";
+              badgeText = `🟢 Registered${uname && host ? ` (${uname}@${host})` : ""}`;
+            } else if (effStatus === "registering") {
+              badgeColor = "yellow";
+              badgeText = "🟡 Registering...";
+            } else if (effStatus === "error") {
+              badgeColor = "red";
+              badgeText = `🔴 SIP Error${regStatus?.error_message ? `: ${regStatus.error_message}` : ""}`;
+            } else if (sipConfig?.is_active && sipConfig?.status === "connected") {
+              badgeColor = "green";
+              badgeText = `🟢 SIP Connected${host ? ` (${host})` : ""}`;
+            } else if (!sipConfig && !host) {
+              badgeColor = "gray";
+              badgeText = "⚪ No SIP Trunk Configured";
+            }
+            return (
+              <Badge color={badgeColor} title={regStatus?.detail || sipConfig?.connection_detail || ""}>
+                {badgeText}
+              </Badge>
+            );
+          })()}
           <button
+            type="button"
             onClick={fetchRegistrationStatus}
+            disabled={refreshingStatus}
             style={{
               background: "var(--panel)",
               border: "1px solid var(--line)",
               color: "var(--fg)",
               padding: "8px 14px",
               borderRadius: "10px",
-              cursor: "pointer",
+              cursor: refreshingStatus ? "not-allowed" : "pointer",
+              opacity: refreshingStatus ? 0.7 : 1,
               fontSize: "13px",
               fontWeight: "600",
               boxShadow: "0 2px 4px rgba(0,0,0,0.02)"
             }}
           >
-            Refresh Status
+            {refreshingStatus ? "Refreshing..." : "Refresh Status"}
           </button>
         </div>
       </div>

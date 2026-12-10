@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 
 import API_BASE_URL from "../config/api.js";
 import api from "../services/api.js";
+import useAuth from "../hooks/useAuth.js";
 
 // Derive Socket.IO root URL from central API_BASE_URL by stripping /api/v1 or /api suffix
 const SOCKET_URL = API_BASE_URL.replace(/\/api(?:\/v1)?\/?$/, "");
@@ -279,6 +280,7 @@ if (typeof window !== "undefined") {
 // ──────────────────────────────────────────────────────────────
 export function CallProvider({ children }) {
   const navigate = useNavigate();
+  const { token, user } = useAuth();
   const [socket, setSocket] = useState(null);
   const [activeCall, setActiveCall] = useState(null);
   const [callState, setCallState] = useState("idle"); // idle, in-progress, completed, failed
@@ -291,23 +293,46 @@ export function CallProvider({ children }) {
   activeCallRef.current = activeCall;
 
   useEffect(() => {
+    // Clear previous tenant state on logout / login / org switch
+    setActiveCall(null);
+    setCallState("idle");
+    setConversationHistory([]);
+    setLatestUtterance(null);
+    setMicGated(false);
+
+    let authToken = token || null;
+    if (!authToken) {
+      try {
+        const rawTok = localStorage.getItem("token");
+        authToken = rawTok ? JSON.parse(rawTok) : null;
+      } catch {
+        authToken = localStorage.getItem("token");
+      }
+    }
+    if (!authToken || !user) {
+      setSocket(null);
+      return undefined;
+    }
+
     // Ringtone element
     const audio = new Audio("/ringtone.mp3");
     audio.loop = true;
     audioRef.current = audio;
 
     // Connect to Socket.IO with authenticated JWT token for strict tenant room isolation
-    let authToken = null;
-    try {
-      const rawTok = localStorage.getItem("token");
-      authToken = rawTok ? JSON.parse(rawTok) : null;
-    } catch {
-      authToken = localStorage.getItem("token");
-    }
     const newSocket = io(SOCKET_URL, {
       transports: ["websocket", "polling"],
-      auth: authToken ? { token: authToken } : undefined,
+      auth: { token: authToken },
     });
+
+    const isEventForTenant = (data) => {
+      if (!data) return false;
+      if (user?.role === "super_admin") return true;
+      if (data.organization_id != null && user?.organization_id != null) {
+        return Number(data.organization_id) === Number(user.organization_id);
+      }
+      return true;
+    };
 
     newSocket.on("connect", () => {
       console.log("Socket.IO Connected:", newSocket.id);
@@ -315,6 +340,7 @@ export function CallProvider({ children }) {
 
     // ── Incoming call (Auto-answered by AI Receptionist) ───
     const handleIncoming = (data) => {
+      if (!isEventForTenant(data)) return;
       if (
         data?.direction === "outbound" ||
         data?.event === "outgoing-call" ||
@@ -374,42 +400,47 @@ export function CallProvider({ children }) {
 
       const callSid = data.call_sid || data.call_id || data.id;
 
-      const newCallData = {
-        call_sid: callSid,
-        call_id: callSid,
-        id: callSid,
-        status: "in-progress",
-        caller_said: "Listening to customer on phone line...",
-        ai_response: "Answering with AI Receptionist greeting...",
-        intent: "Inbound Call",
-        emotion: "Neutral",
-        language: "English",
-        rag_source: "Live Receptionist RAG Engine",
-        receptionist_state: "Caller connected, Auto-answered, Speech-to-Text active",
-        phase: "listening",
-        duration: "00:00",
-        start_time: Date.now(),
-        ...data,
-        customer_number: resolvedPhone,
-        caller_number: resolvedPhone,
-        customer_name: resolvedName,
-        caller_phone: resolvedPhone,
-        caller_name: resolvedName,
-        phone: resolvedPhone,
-        name: resolvedName,
-        caller: {
-          ...(data.caller || {}),
-          phone: resolvedPhone,
-          name: resolvedName,
+      const authStartMs = data.start_time
+        ? (typeof data.start_time === "number" ? data.start_time : new Date(data.start_time).getTime())
+        : (data.answered_at ? new Date(data.answered_at).getTime() : (data.created_at ? new Date(data.created_at).getTime() : Date.now()));
+
+      setActiveCall((prev) => {
+        const prevSid = prev?.call_sid || prev?.call_id || prev?.id;
+        const sameActiveCall = Boolean(prev && callSid && prevSid === callSid);
+        return {
+          call_sid: callSid,
+          call_id: callSid,
+          id: callSid,
+          status: "in-progress",
+          intent: data.intent || (sameActiveCall ? prev.intent : null),
+          emotion: data.emotion || (sameActiveCall ? prev.emotion : null),
+          language: data.language || (sameActiveCall ? prev.language : null),
+          rag_source: data.rag_source || (sameActiveCall ? prev.rag_source : null),
+          receptionist_state: "SIP Call Connected",
+          phase: "listening",
+          duration: "00:00",
+          answered_at: data.answered_at || (sameActiveCall ? prev.answered_at : new Date(authStartMs).toISOString()),
+          start_time: sameActiveCall && prev?.start_time ? prev.start_time : authStartMs,
+          ...data,
           customer_number: resolvedPhone,
+          caller_number: resolvedPhone,
           customer_name: resolvedName,
           caller_phone: resolvedPhone,
           caller_name: resolvedName,
-          is_known: Boolean(resolvedName && !["Unknown", "Unknown Caller", "Private Number"].includes(resolvedName) && resolvedName !== resolvedPhone)
-        }
-      };
-
-      setActiveCall(newCallData);
+          phone: resolvedPhone,
+          name: resolvedName,
+          caller: {
+            ...(data.caller || {}),
+            phone: resolvedPhone,
+            name: resolvedName,
+            customer_number: resolvedPhone,
+            customer_name: resolvedName,
+            caller_phone: resolvedPhone,
+            caller_name: resolvedName,
+            is_known: Boolean(resolvedName && !["Unknown", "Unknown Caller", "Private Number"].includes(resolvedName) && resolvedName !== resolvedPhone)
+          }
+        };
+      });
       setCallState("in-progress");
       setConversationHistory([]);
       audio.pause();
@@ -901,7 +932,7 @@ export function CallProvider({ children }) {
       }
       _playedAiAudioHashes.clear();
     };
-  }, [navigate]);
+  }, [navigate, token, user?.organization_id, user?.role]);
 
   const acceptCall = () => {
     setCallState("in-progress");
