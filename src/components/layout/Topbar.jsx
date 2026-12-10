@@ -2,13 +2,27 @@ import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import useAuth from "../../hooks/useAuth.js";
 
+function formatRoleLabel(role) {
+  if (role === "super_admin") return "Super Admin";
+  if (role === "admin") return "Organisation Admin";
+  if (role === "staff") return "Staff";
+  return role || "User";
+}
+
+function getInitials(name, fallback = "U") {
+  const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return fallback;
+}
+
 export default function Topbar({ onToggleSidebar = () => {} }) {
   const { user } = useAuth();
   const navigate = useNavigate();
 
-  const userName = user?.name || (user?.role === "super_admin" ? "Super Admin" : "Organization Admin");
-  const userOrg = user?.organization_name || "Aminoid Technologies";
-  const userInitial = "OA";
+  const userName = user?.name || "Loading...";
+  const userOrg = user?.organization_name || "";
+  const userInitial = getInitials(user?.name, user?.role === "super_admin" ? "SA" : "OA");
 
   const [theme, setTheme] = useState(() => localStorage.getItem("app_theme") || "light");
 
@@ -63,7 +77,7 @@ export default function Topbar({ onToggleSidebar = () => {} }) {
           <div className="avatar">{userInitial}</div>
           <div className="profile-info">
             <strong className="profile-name">{userName}</strong>
-            <small className="profile-org">{userOrg}</small>
+            {userOrg ? <small className="profile-org">{userOrg}</small> : null}
           </div>
         </div>
 

@@ -36,6 +36,17 @@ api.interceptors.response.use(
     return response;
   },
   (error) => {
+    const statusCode = error?.response?.status;
+    const reqUrl = String(error?.config?.url || "");
+    const isAuthAttempt = reqUrl.includes("/auth/login") || reqUrl.includes("/auth/register");
+    if (statusCode === 401 && !isAuthAttempt && typeof window !== "undefined") {
+      localStorage.removeItem("token");
+      const p = window.location.pathname || "";
+      if (!p.includes("/login") && !p.includes("/signup")) {
+        window.location.replace("/login");
+      }
+    }
+
     let message = "Something went wrong";
     if (error?.response?.data) {
       if (typeof error.response.data.detail === "string") {

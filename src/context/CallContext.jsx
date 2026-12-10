@@ -296,9 +296,17 @@ export function CallProvider({ children }) {
     audio.loop = true;
     audioRef.current = audio;
 
-    // Connect to Socket.IO
+    // Connect to Socket.IO with authenticated JWT token for strict tenant room isolation
+    let authToken = null;
+    try {
+      const rawTok = localStorage.getItem("token");
+      authToken = rawTok ? JSON.parse(rawTok) : null;
+    } catch {
+      authToken = localStorage.getItem("token");
+    }
     const newSocket = io(SOCKET_URL, {
-      transports: ["websocket", "polling"]
+      transports: ["websocket", "polling"],
+      auth: authToken ? { token: authToken } : undefined,
     });
 
     newSocket.on("connect", () => {

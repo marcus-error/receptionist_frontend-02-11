@@ -111,11 +111,15 @@ export default function Dialer() {
     return false;
   };
 
-  // ── Load registration status & call history on mount ──────
+  // ── Load registration status & call history on mount / org change ──
   useEffect(() => {
-    fetchRegistrationStatus();
-    fetchCallHistory();
-  }, [user?.organization_id]);
+    setRegStatus(null);
+    setCallHistory([]);
+    if (user?.organization_id || user?.role === "super_admin") {
+      fetchRegistrationStatus();
+      fetchCallHistory();
+    }
+  }, [user?.organization_id, user?.role]);
 
   // ── Duration timer ─────────────────────────────────────────
   useEffect(() => {

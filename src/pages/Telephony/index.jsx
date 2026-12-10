@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import telephonyService from "../../services/telephony.service";
+import useAuth from "../../hooks/useAuth";
 import "./sipTelephony.css";
 
 // Public backend base for webhook URLs (falls back to localhost:8000 for dev)
@@ -40,6 +41,7 @@ const emptyForm = {
 };
 
 export default function Telephony() {
+  const { user } = useAuth();
   const [form, setForm] = useState(emptyForm);
   const [configs, setConfigs] = useState([]);
   const [selectedConfigId, setSelectedConfigId] = useState(null);
@@ -173,8 +175,15 @@ export default function Telephony() {
   }, []);
 
   useEffect(() => {
-    loadAllConfigs();
-  }, [loadAllConfigs]);
+    setConfigs([]);
+    setSelectedConfigId(null);
+    setRegStatus("unregistered");
+    setRegDetail("");
+    if (user?.organization_id || user?.role === "super_admin") {
+      loadAllConfigs();
+      loadRegStatus();
+    }
+  }, [user?.organization_id, user?.role, loadAllConfigs, loadRegStatus]);
 
   // Poll registration status every 5 s while registering
   useEffect(() => {
