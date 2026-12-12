@@ -61,48 +61,93 @@ const parseDurationSec = (durStr) => {
   return 0;
 };
 
+const parseUtcTimestamp = (raw) => {
+  if (!raw || raw === "—") return null;
+  if (raw instanceof Date) return isNaN(raw.getTime()) ? null : raw;
+  if (typeof raw === "number") {
+    const d = new Date(raw);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  let s = String(raw).trim();
+  if (!s) return null;
+  // Normalize space-separated SQL datetimes (e.g. "2026-12-12 06:21:19")
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s)) {
+    s = s.replace(" ", "T");
+  }
+  // Only append Z if no explicit timezone offset (Z, +HH:MM, -HH:MM, GMT, UTC) exists
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2}|GMT|UTC)$/i.test(s);
+  const d = new Date(hasTz ? s : `${s}Z`);
+  return isNaN(d.getTime()) ? null : d;
+};
+
+const formatDurationFromSeconds = (totalSec) => {
+  if (totalSec === null || totalSec === undefined || isNaN(totalSec) || totalSec < 0) return "—";
+  const sec = Math.floor(totalSec);
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const secs = sec % 60;
+  if (hrs > 0) {
+    return `${hrs.toString().padStart(2, "0")}:${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+  }
+  return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+};
+
 const formatCallTime = (isoString) => {
   if (!isoString || isoString === "—") return { date: "—", time: "—", full: "—" };
-  const d = new Date(isoString);
-  if (isNaN(d.getTime())) return { date: isoString, time: "", full: isoString };
+  const d = parseUtcTimestamp(isoString);
+  if (!d) return { date: "—", time: "—", full: "—" };
+  const dateStr = d.toLocaleDateString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    timeZone: "Asia/Kolkata",
+  });
+  const timeStr = d.toLocaleTimeString("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+    timeZone: "Asia/Kolkata",
+  }).replace(/\b(am|pm)\b/i, (m) => m.toUpperCase());
   return {
-    date: d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }),
-    time: d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
-    full: d.toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+    date: dateStr,
+    time: timeStr,
+    full: `${dateStr}, ${timeStr} IST`,
   };
 };
 
 const getCallTimestamps = (call) => {
-  const startRaw = call.created_at || call.start_time || call.started_at;
-  if (!startRaw) {
-    return {
-      start: { date: "—", time: "—", full: "—" },
-      end: { date: "—", time: "—", full: "—" },
-    };
-  }
+  const startRaw = call.answered_at || call.start_time || call.started_at || call.created_at;
+  const startDate = parseUtcTimestamp(startRaw);
+  const startFormatted = startDate ? formatCallTime(startDate) : { date: "—", time: "—", full: "—" };
 
-  const startDate = new Date(startRaw);
-  const startFormatted = formatCallTime(startRaw);
-
+  const endRaw = call.ended_at || call.end_time;
+  const endDate = parseUtcTimestamp(endRaw);
   const durSec = parseDurationSec(call.duration);
-  const updatedRaw = call.updated_at || call.end_time || call.ended_at;
 
   let endFormatted;
-  if (updatedRaw && new Date(updatedRaw).getTime() - startDate.getTime() > 1500) {
-    endFormatted = formatCallTime(updatedRaw);
-  } else if (durSec > 0) {
-    const endDate = new Date(startDate.getTime() + durSec * 1000);
-    endFormatted = formatCallTime(endDate.toISOString());
+  if (endDate) {
+    endFormatted = formatCallTime(endDate);
   } else if (
     String(call.status || "").toLowerCase().includes("in-progress") ||
-    String(call.status || "").toLowerCase().includes("ringing")
+    String(call.status || "").toLowerCase().includes("ringing") ||
+    String(call.status || "").toLowerCase().includes("on-hold")
   ) {
     endFormatted = { date: "In Progress", time: "Active", full: "In Progress..." };
+  } else if (startDate && durSec > 0) {
+    endFormatted = formatCallTime(new Date(startDate.getTime() + durSec * 1000));
   } else {
-    endFormatted = startFormatted;
+    endFormatted = { date: "—", time: "—", full: "—" };
   }
 
-  return { start: startFormatted, end: endFormatted };
+  let durationDisplay = call.duration || "—";
+  if (startDate && endDate && endDate.getTime() >= startDate.getTime()) {
+    durationDisplay = formatDurationFromSeconds((endDate.getTime() - startDate.getTime()) / 1000);
+  } else if (call.duration && call.duration !== "00:00") {
+    durationDisplay = call.duration;
+  }
+
+  return { start: startFormatted, end: endFormatted, duration: durationDisplay };
 };
 
 const getCustomerDetails = (call) => {
@@ -392,7 +437,7 @@ export default function VoiceHistory() {
                       {/* Duration */}
                       <td className="vh-td">
                         <span className="vh-badge-duration">
-                          <Clock size={11} /> {call.duration || "00:00"}
+                          <Clock size={11} /> {times.duration}
                         </span>
                       </td>
 
@@ -493,7 +538,7 @@ export default function VoiceHistory() {
 
                     <div className="vh-telemetry-item">
                       <span className="vh-telemetry-label">Duration</span>
-                      <strong className="vh-telemetry-val">{selectedCall.duration || "00:00"}</strong>
+                      <strong className="vh-telemetry-val">{getCallTimestamps(selectedCall).duration}</strong>
                     </div>
 
                     <div className="vh-telemetry-item">

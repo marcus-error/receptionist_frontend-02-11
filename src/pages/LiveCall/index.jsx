@@ -162,12 +162,15 @@ function formatDurationClock(seconds) {
 
 // Clean status formatter
 function formatCallStatus(status) {
-  if (!status) return "Standby";
+  if (!status) return "—";
   const s = String(status).toLowerCase();
-  if (s.includes("completed")) return "Completed";
+  if (s.includes("completed") || s.includes("ended")) return "Completed";
   if (s.includes("failed")) return "Failed";
+  if (s.includes("hold")) return "On Hold";
+  if (s.includes("ring")) return "Ringing";
+  if (s.includes("incoming")) return "Incoming";
   if (s.includes("progress")) return "In Progress";
-  if (s.includes("connected")) return "Completed";
+  if (s.includes("connected")) return "Connected";
   return status.charAt(0).toUpperCase() + status.slice(1);
 }
 
@@ -203,7 +206,15 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
 
   const dialogueStreamRef = useRef(null);
 
-  const isLive = Boolean(activeCall && (callState === "in-progress" || callState === "connected" || callState === "on-hold" || activeCall.status === "on-hold"));
+  const isLive = Boolean(
+    activeCall &&
+    (callState === "incoming" ||
+      callState === "ringing" ||
+      callState === "in-progress" ||
+      callState === "connected" ||
+      callState === "on-hold" ||
+      activeCall.status === "on-hold")
+  );
   const callData = isLive ? activeCall : null;
 
   // Live SIP Trunk registration / connection check
@@ -388,34 +399,18 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
   }, [isLive, activeCall?.answered_at, activeCall?.start_time, activeCall?.created_at]);
 
   const formattedDuration = useMemo(() => {
-    if (isLive) {
-      return formatDurationClock(liveElapsed);
-    }
-    if (dbCall?.duration && dbCall.duration !== "00:00") {
-      return formatDurationClock(parseDurationSeconds(dbCall.duration));
-    }
-    if (dbCall?.answered_at && dbCall?.ended_at) {
-      const diff = Math.max(0, Math.floor((new Date(dbCall.ended_at).getTime() - new Date(dbCall.answered_at).getTime()) / 1000));
-      return formatDurationClock(diff);
-    }
-    if (dbCall?.duration) {
-      return formatDurationClock(parseDurationSeconds(dbCall.duration));
-    }
-    return "00:00:00";
-  }, [isLive, liveElapsed, dbCall?.duration, dbCall?.answered_at, dbCall?.ended_at]);
+    if (!isLive || !activeCall) return "—";
+    const startRaw = activeCall?.answered_at || activeCall?.start_time || activeCall?.created_at;
+    if (!startRaw) return "—";
+    return formatDurationClock(liveElapsed);
+  }, [isLive, activeCall, liveElapsed]);
 
-  // Call Start Time
+  // Call Start Time (strictly from active live call, never from previous dbCall)
   const displayStartTime = useMemo(() => {
-    if (isLive) {
-      const val = activeCall?.answered_at || activeCall?.created_at || activeCall?.start_time;
-      if (val) return formatCallTime(val);
-      return "--:--:--";
-    }
-    if (dbCall?.answered_at || dbCall?.created_at) {
-      return formatCallTime(dbCall.answered_at || dbCall.created_at);
-    }
-    return "--:--:--";
-  }, [isLive, activeCall?.answered_at, activeCall?.created_at, activeCall?.start_time, dbCall?.answered_at, dbCall?.created_at]);
+    if (!isLive || !activeCall) return "—";
+    const val = activeCall?.answered_at || activeCall?.created_at || activeCall?.start_time;
+    return val ? formatCallTime(val) : "—";
+  }, [isLive, activeCall]);
 
   const currentPhase = isLive ? (activeCall?.phase || "speaking") : "standby";
 
@@ -450,7 +445,7 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
         setDbCall(latestData);
 
         if (activeData && activeData.call_sid) {
-          setActiveCall(prev => prev || activeData);
+          setActiveCall(activeData);
           if (setCallState) setCallState(activeData.status || "in-progress");
           setIsHolding(Boolean(activeData.is_on_hold));
           setIsMuted(Boolean(activeData.is_muted));
@@ -468,6 +463,12 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
               };
             })));
           }
+        } else {
+          if (setActiveCall) setActiveCall(null);
+          if (setCallState) setCallState("idle");
+          setLiveElapsed(0);
+          setIsHolding(false);
+          setIsMuted(false);
         }
       } catch (err) {
         console.error("Failed to load live call details:", err);
@@ -1114,7 +1115,7 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
               </div>
               <span className={`details-live-badge ${isLive ? "live" : "standby"}`}>
                 <span className={isLive ? "live-green-dot" : "standby-dot"} />
-                {isLive ? "Live" : (dbCall ? "Completed" : "Standby")}
+                {isLive ? "Live" : "Waiting for call details"}
               </span>
             </div>
 
@@ -1129,16 +1130,16 @@ export default function LiveCall({ isDemo: isDemoProp = false }) {
                   </svg>
                 </div>
                 <span className="detail-tile-label">Call Type</span>
-                <strong className="detail-tile-value">{activeCall?.call_type || dbCall?.call_type || "--"}</strong>
+                <strong className="detail-tile-value">{isLive ? (activeCall?.call_type || "—") : "—"}</strong>
               </div>
 
               {/* Tile 2: Call Status */}
               <div className="detail-tile-box">
                 <div className="detail-tile-icon-row">
-                  <span className={`status-solid-dot ${isLive ? "live" : (dbCall ? "completed" : "idle")}`} />
+                  <span className={`status-solid-dot ${isLive ? "live" : "idle"}`} />
                 </div>
                 <span className="detail-tile-label">Call Status</span>
-                <strong className="detail-tile-value">{isLive ? "In Progress" : (dbCall ? formatCallStatus(dbCall.status) : "Standby")}</strong>
+                <strong className="detail-tile-value">{isLive ? formatCallStatus(activeCall?.status || callState) : "—"}</strong>
               </div>
 
               {/* Tile 3: Start Time */}
