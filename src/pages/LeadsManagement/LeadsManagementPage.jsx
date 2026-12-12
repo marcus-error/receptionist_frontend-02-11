@@ -262,11 +262,23 @@ export default function LeadsManagementPage() {
     }
   };
 
+  const parseUtcTimestamp = (isoStr) => {
+    if (!isoStr || isoStr === "—") return null;
+    let s = String(isoStr).trim();
+    if (!s) return null;
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s)) {
+      s = s.replace(" ", "T");
+    }
+    const hasTz = /(?:Z|[+-]\d{2}:?\d{2}|GMT|UTC)$/i.test(s);
+    const d = new Date(hasTz ? s : `${s}Z`);
+    return isNaN(d.getTime()) ? null : d;
+  };
+
   const formatDateTime = (isoStr) => {
-    if (!isoStr) return "—";
+    if (!isoStr || isoStr === "—") return "—";
     try {
-      const d = new Date(isoStr);
-      if (isNaN(d.getTime())) return isoStr;
+      const d = parseUtcTimestamp(isoStr);
+      if (!d) return "—";
       return d.toLocaleString("en-US", {
         month: "short",
         day: "numeric",
@@ -274,9 +286,10 @@ export default function LeadsManagementPage() {
         hour: "numeric",
         minute: "2-digit",
         hour12: true,
+        timeZone: "Asia/Kolkata",
       });
     } catch {
-      return isoStr;
+      return "—";
     }
   };
 
@@ -600,11 +613,13 @@ export default function LeadsManagementPage() {
 
                       {/* Product / Service */}
                       <td>
-                        {lead.product_service?.includes("Discussed") ? (
+                        {!lead.product_service || lead.product_service === "Not provided" ? (
+                          <span className="lead-not-provided">{lead.product_service || "—"}</span>
+                        ) : lead.product_service?.includes("Discussed") ? (
                           <span className="lead-discussed">{lead.product_service}</span>
                         ) : (
-                          <span style={{ color: "#ffffff", fontWeight: 500 }}>
-                            {lead.product_service || "—"}
+                          <span className="lead-product-service">
+                            {lead.product_service}
                           </span>
                         )}
                       </td>
@@ -722,7 +737,7 @@ export default function LeadsManagementPage() {
             </div>
 
             {/* Drawer Tabs */}
-            <div style={{ display: "flex", borderBottom: "1px solid var(--line)", background: "rgba(9, 13, 22, 0.7)" }}>
+            <div className="drawer-tabs-bar">
               <button
                 className={`btn ${drawerTab === "overview" ? "primary" : ""}`}
                 style={{ borderRadius: 0, border: "none", padding: "10px 18px", fontSize: "13px" }}
@@ -810,7 +825,7 @@ export default function LeadsManagementPage() {
                       <div className="detail-fields-grid">
                         <div className="detail-field" style={{ gridColumn: "span 2" }}>
                           <span className="detail-field-label">Discussed or Booked</span>
-                          <span className="detail-field-value" style={{ color: "#ffffff", fontWeight: 600 }}>
+                          <span className="detail-field-value lead-product-service" style={{ fontWeight: 600 }}>
                             {leadDetails.product_service.display}
                           </span>
                         </div>
@@ -880,7 +895,7 @@ export default function LeadsManagementPage() {
                           {leadDetails.appointment.calendar_event_id && (
                             <div className="detail-field" style={{ gridColumn: "span 2" }}>
                               <span className="detail-field-label">Google Calendar Event ID</span>
-                              <span className="detail-field-value" style={{ fontFamily: "monospace", fontSize: "11px", color: "#38bdf8" }}>
+                              <span className="detail-field-value lead-calendar-event-id">
                                 {leadDetails.appointment.calendar_event_id}
                               </span>
                             </div>
