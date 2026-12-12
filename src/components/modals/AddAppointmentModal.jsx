@@ -56,7 +56,9 @@ export default function AddAppointmentModal({ isOpen, onClose, onAdd }) {
     setError("");
     setSuccessMsg("");
     if (!form.customer.trim()) return setError("Customer name is required.");
-    if (!form.phone.trim()) return setError("Phone is required.");
+    const cleanPhone = form.phone.replace(/\D/g, "");
+    if (!cleanPhone) return setError("Phone is required.");
+    if (cleanPhone.length !== 10) return setError("Phone number must be exactly 10 digits.");
     if (!form.date) return setError("Date is required.");
 
     // Determine department automatically from selected staff member
@@ -70,7 +72,7 @@ export default function AddAppointmentModal({ isOpen, onClose, onAdd }) {
       setSubmitting(true);
       await onAdd({
         customer: form.customer.trim(),
-        phone: form.phone.trim(),
+        phone: cleanPhone,
         email: form.email.trim() || null,
         department: department,
         staff: form.staff || "Assigned Staff",
@@ -131,10 +133,16 @@ export default function AddAppointmentModal({ isOpen, onClose, onAdd }) {
             <div className="group">
               <label style={{ color: "var(--heading)" }}>Phone *</label>
               <input
-                type="text"
-                placeholder="+91 XXXXX XXXXX"
+                type="tel"
+                inputMode="numeric"
+                maxLength={10}
+                pattern="[0-9]{10}"
+                placeholder="Enter 10-digit phone number"
                 value={form.phone}
-                onChange={set("phone")}
+                onChange={(e) => {
+                  const digitsOnly = e.target.value.replace(/\D/g, "").slice(0, 10);
+                  setForm({ ...form, phone: digitsOnly });
+                }}
                 required
               />
             </div>

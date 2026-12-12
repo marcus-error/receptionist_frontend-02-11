@@ -70,6 +70,8 @@ export default function Dialer() {
 
   // Local active call state for manual outbound dialing
   const [localCall, setLocalCall] = useState(null);
+  const [isDialing, setIsDialing] = useState(false);
+  const dialStartedAtRef = useRef(0);
   const [regStatus, setRegStatus] = useState(null);
   const [sipConfig, setSipConfig] = useState(null);
   const [refreshingStatus, setRefreshingStatus] = useState(false);
@@ -210,12 +212,15 @@ export default function Dialer() {
 
   // 🟢 Make Outbound Call
   const handleStartCall = async () => {
+    if (isDialing || isAnyCallActive) return;
     unlockAudioContext();
     const targetPhone = phoneNumber.trim();
     if (!targetPhone) {
       alert("Please enter a phone number to dial.");
       return;
     }
+    setIsDialing(true);
+    dialStartedAtRef.current = Date.now();
     try {
       if (setConversationHistory) setConversationHistory([]);
       const tempCall = {
@@ -269,11 +274,17 @@ export default function Dialer() {
       setLocalCall(null);
       if (setActiveCall) setActiveCall(null);
       if (setCallState) setCallState("idle");
+    } finally {
+      setIsDialing(false);
     }
   };
 
   // 🔴 Hang Up Call
   const handleEndCall = async () => {
+    if (isDialing || (Date.now() - dialStartedAtRef.current < 1500)) {
+      console.warn("[Dialer] Ignoring accidental hangup immediately after dial.");
+      return;
+    }
     const activeSid = localCall?.call_sid || localCall?.sid || (isOutboundActive ? (activeCall?.call_sid || activeCall?.call_id) : null);
     if (activeSid) {
       try {
@@ -481,11 +492,11 @@ export default function Dialer() {
           {/* Action Control Buttons */}
           <div className="dialer-actions-grid">
             {!isAnyCallActive ? (
-              <button className="btn-dial" onClick={handleStartCall}>
-                <Phone size={20} /> DIAL NUMBER
+              <button type="button" className="btn-dial" onClick={handleStartCall} disabled={isDialing}>
+                <Phone size={20} /> {isDialing ? "DIALING..." : "DIAL NUMBER"}
               </button>
             ) : (
-              <button className="btn-hangup" onClick={handleEndCall}>
+              <button type="button" className="btn-hangup" onClick={handleEndCall} disabled={isDialing}>
                 <PhoneOff size={20} /> END CALL
               </button>
             )}
@@ -560,7 +571,9 @@ export default function Dialer() {
 
               <div style={{ display: "flex", justifyContent: "center" }}>
                 <button
+                  type="button"
                   onClick={handleEndCall}
+                  disabled={isDialing}
                   style={{
                     backgroundColor: "#ef4444",
                     color: "white",

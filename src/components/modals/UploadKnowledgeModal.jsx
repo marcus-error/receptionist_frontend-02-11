@@ -3,6 +3,8 @@ import { useState, useRef } from "react";
 export default function UploadKnowledgeModal({ isOpen, onClose, onUpload, isSuperAdmin = false }) {
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const [uploadStatus, setUploadStatus] = useState("");
   const [documentType, setDocumentType] = useState("RAG");
   const [scope, setScope] = useState("organization");
   const fileInputRef = useRef(null);
@@ -27,23 +29,42 @@ export default function UploadKnowledgeModal({ isOpen, onClose, onUpload, isSupe
   };
 
   const handleUploadSubmit = async () => {
+    if (uploading) return;
     if (selectedFiles.length === 0) {
-      alert("Please select at least one file to upload.");
+      setUploadError("Please select at least one file to upload.");
       return;
     }
 
+    setUploadError("");
+    const failedFiles = [];
+    let firstErr = "";
     try {
       setUploading(true);
-      for (const file of selectedFiles) {
-        await onUpload(file, { scope, document_type: documentType });
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const file = selectedFiles[i];
+        setUploadStatus(`Uploading & indexing ${i + 1}/${selectedFiles.length}: ${file.name}`);
+        try {
+          await onUpload(file, { scope, document_type: documentType });
+        } catch (fileErr) {
+          failedFiles.push(file);
+          if (!firstErr) firstErr = fileErr?.message || "Unknown error occurred";
+        }
+      }
+      if (failedFiles.length > 0) {
+        setSelectedFiles(failedFiles);
+        setUploadError(`Upload failed: ${firstErr}`);
+        setUploadStatus("");
+        return;
       }
       setSelectedFiles([]);
+      setUploadStatus("");
       setDocumentType("RAG");
       setScope("organization");
       onClose();
     } catch (err) {
       console.error("Failed to upload knowledge files:", err);
-      alert(`Upload failed: ${err.message || "Unknown error occurred"}`);
+      setUploadError(`Upload failed: ${err.message || "Unknown error occurred"}`);
+      setUploadStatus("");
     } finally {
       setUploading(false);
     }
@@ -108,6 +129,17 @@ export default function UploadKnowledgeModal({ isOpen, onClose, onUpload, isSupe
               </div>
             )}
           </div>
+
+          {uploadStatus && (
+            <div style={{ marginBottom: "10px", padding: "8px 12px", borderRadius: "6px", background: "#eff6ff", color: "#1d4ed8", fontSize: "12.5px" }}>
+              {uploadStatus}
+            </div>
+          )}
+          {uploadError && (
+            <div style={{ marginBottom: "10px", padding: "8px 12px", borderRadius: "6px", background: "#fef2f2", color: "#b91c1c", fontSize: "12.5px" }}>
+              {uploadError}
+            </div>
+          )}
 
           <input
             type="file"

@@ -2,6 +2,7 @@ import { useEffect, useState, useRef } from "react";
 import Badge from "../../components/ui/Badge.jsx";
 import API_BASE_URL from "../../config/api.js";
 import { knowledgeService } from "../../services/knowledge.service.js";
+import { useAuthContext } from "../../context/AuthContext.jsx";
 
 function cleanAndDeduplicateResponse(text) {
   if (!text || typeof text !== "string") return "";
@@ -102,6 +103,7 @@ const LANG_CODE_TO_STT = {
 };
 
 export default function Voice() {
+  const { user } = useAuthContext();
   const [callData, setCallData] = useState({
     caller_said: "",
     ai_response: "",
@@ -586,7 +588,7 @@ export default function Voice() {
     };
     fetchActiveDocument();
     return () => { isMounted = false; };
-  }, []);
+  }, [user?.id, user?.organization_id]);
 
   useEffect(() => {
     let isSubscribed = true;
@@ -612,7 +614,8 @@ export default function Voice() {
       // WebSocket URL. The voice socket is mounted at the root level (/ws/voice),
       // not under the /api/v1 prefix, so we must derive the server root first.
       const wsServerRoot = API_BASE_URL.replace(/\/api(?:\/v1)?\/?$/, "").replace(/^http/, "ws");
-      const wsUrl = wsServerRoot + "/ws/voice" + (token ? `?token=${encodeURIComponent(token)}` : "");
+      const orgQuery = user?.organization_id ? `&organization_id=${encodeURIComponent(user.organization_id)}` : "";
+      const wsUrl = wsServerRoot + "/ws/voice" + (token ? `?token=${encodeURIComponent(token)}${orgQuery}` : "");
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -620,7 +623,7 @@ export default function Voice() {
         if (isSubscribed) setStatus("Connected");
         if (token) {
           try {
-            ws.send(JSON.stringify({ type: "auth", token }));
+            ws.send(JSON.stringify({ type: "auth", token, organization_id: user?.organization_id || null }));
           } catch (e) {}
         }
       };
@@ -931,7 +934,7 @@ export default function Voice() {
         recognitionRef.current = null;
       }
     };
-  }, []);
+  }, [user?.id, user?.organization_id]);
 
   // Update recognition language dynamically
   const handleLanguageChange = (e) => {
@@ -1007,6 +1010,7 @@ export default function Voice() {
       wsRef.current.send(JSON.stringify({
         type: "start_call",
         token: token,
+        organization_id: user?.organization_id || null,
         language: sttLang
       }));
     }

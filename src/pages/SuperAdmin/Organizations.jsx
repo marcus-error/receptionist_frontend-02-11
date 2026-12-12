@@ -1,9 +1,13 @@
 import { useState, useEffect } from "react";
+import { useNavigate } from "react-router-dom";
 import api from "../../services/api.js";
 import Badge from "../../components/ui/Badge.jsx";
+import { useAuthContext } from "../../context/AuthContext.jsx";
 import { ShieldCheck, Building2, Eye, CheckCircle, Clock, AlertTriangle, Trash2 } from "lucide-react";
 
 export default function OrganizationsManager() {
+  const navigate = useNavigate();
+  const { logout } = useAuthContext();
   const [organizations, setOrganizations] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -86,12 +90,18 @@ export default function OrganizationsManager() {
     try {
       setDeleting(true);
       setDeleteError("");
-      await api.delete(`/organizations/${deleteTargetOrg.id}`);
+      const res = await api.delete(`/organizations/${deleteTargetOrg.id}`);
+      if (res?.status !== 200 || (res?.data?.status && res.data.status !== "success")) {
+        throw new Error(res?.data?.message || "Organization deletion was not confirmed.");
+      }
       setDeleteTargetOrg(null);
       setDeleteConfirmName("");
-      await fetchOrganizations();
+      if (logout) logout();
+      localStorage.removeItem("token");
+      sessionStorage.clear();
+      navigate("/login", { replace: true });
     } catch (err) {
-      setDeleteError(err.message || "Failed to delete organization");
+      setDeleteError(err?.response?.data?.detail || err.message || "Failed to delete organization");
     } finally {
       setDeleting(false);
     }
